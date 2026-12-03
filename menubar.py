@@ -1267,7 +1267,7 @@ class AppDelegate(NSObject):
                 AppKit.NSMakeRect(268, 162, 80, 18)
             )
             self.pin_btn.setFrame_(
-                AppKit.NSMakeRect(256, 298, 28, 22)
+                AppKit.NSMakeRect(self._pin_x(), 298, 28, 22)
             )
             self.table_scroll.setFrame_(
                 AppKit.NSMakeRect(12, 16, POPOVER_W - 24, 140)
@@ -1933,16 +1933,38 @@ class AppDelegate(NSObject):
         self.clear_text_btn.animator().setAlphaValue_(target)
         AppKit.NSAnimationContext.endGrouping()
 
+    def _pin_x(self) -> float:
+        # While the clear button is faded out and the pin is the only control
+        # left, it takes the free slot so no gap remains between the icons.
+        if self.pinned and not self.input_view.string().strip():
+            return 288.0
+        return 256.0
+
     def _update_pin_button(self):
         # Same appearance rule as the clear button, plus one exception: an
         # active pin stays visible even if the text is cleared, otherwise it
         # could neither be seen nor released.
         target = 1.0 if (self.pinned or self.input_view.string().strip()) else 0.0
-        if abs(self.pin_btn.alphaValue() - target) < 0.01:
+        x = self._pin_x()
+        need_alpha = abs(self.pin_btn.alphaValue() - target) >= 0.01
+        # The frame is managed by _apply_history_state in the full-view history
+        # screen, where the pin lives in the "Recent / Clear" header row.
+        need_x = (
+            self.pin_btn.frame().origin.x != x
+            and not (self.history_mode == "screen" and self.history_expanded)
+        )
+        if not (need_alpha or need_x):
             return
         AppKit.NSAnimationContext.beginGrouping()
-        AppKit.NSAnimationContext.currentContext().setDuration_(0.2)
-        self.pin_btn.animator().setAlphaValue_(target)
+        ctx = AppKit.NSAnimationContext.currentContext()
+        ctx.setDuration_(0.2)
+        ctx.setTimingFunction_(
+            AppKit.CAMediaTimingFunction.functionWithName_("easeInEaseOut")
+        )
+        if need_alpha:
+            self.pin_btn.animator().setAlphaValue_(target)
+        if need_x:
+            self.pin_btn.animator().setFrameOrigin_(AppKit.NSMakePoint(x, 298))
         AppKit.NSAnimationContext.endGrouping()
 
     def clearText_(self, sender):
