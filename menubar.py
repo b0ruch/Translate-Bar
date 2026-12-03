@@ -480,6 +480,9 @@ class AppDelegate(NSObject):
             load_history_expanded() if self.history_mode == "inline" else False
         )
         self._last_click = 0.0
+        # Pin is per-open: it keeps the popover visible over other windows and
+        # resets when the popover closes.
+        self.pinned = False
         self._prev_input = ""
         self._req_id = 0
         self._fade_timer = None
@@ -631,9 +634,20 @@ class AppDelegate(NSObject):
         _pointer_cursor(self.clear_text_btn, self)
 
         self.caption = _secondary_label(
-            AppKit.NSMakeRect(12, 300, 268, 18), ""
+            AppKit.NSMakeRect(12, 300, 236, 18), ""
         )
         c.addSubview_(self.caption)
+
+        self.pin_btn = _icon_button(
+            AppKit.NSMakeRect(256, 298, 28, 22),
+            "pin",
+            "📌",
+            "togglePin:",
+            self,
+            tip=t("tip_pin"),
+        )
+        c.addSubview_(self.pin_btn)
+        _pointer_cursor(self.pin_btn, self)
 
         self.copy_btn = _icon_button(
             AppKit.NSMakeRect(320, 298, 28, 22),
@@ -719,6 +733,7 @@ class AppDelegate(NSObject):
         # Semitransient: closes on outside click, stays open for in-popover menus.
         self.popover.setBehavior_(AppKit.NSPopoverBehaviorSemitransient)
         self.popover.setDelegate_(self)
+        self._set_pinned(False)
         self._debounce_timer = None
         self._last_caption = ""
         try:
@@ -735,7 +750,7 @@ class AppDelegate(NSObject):
             self._outside_monitor = None
 
     def _outside_click(self, event):
-        if self.popover.isShown():
+        if self.popover.isShown() and not self.pinned:
             self.popover.close()
 
     # --- Updates ---------------------------------------------------------
@@ -1144,6 +1159,34 @@ class AppDelegate(NSObject):
             t("tip_history_collapse" if self.history_expanded else "tip_history_expand")
         )
 
+    def _set_pinned(self, pinned: bool) -> None:
+        self.pinned = pinned
+        img = _symbol("pin.fill" if pinned else "pin", 14)
+        if img is not None:
+            self.pin_btn.setImage_(img)
+            self.pin_btn.setImagePosition_(AppKit.NSImageOnly)
+        else:
+            self.pin_btn.setImage_(None)
+            self.pin_btn.setTitle_("📌")
+        self.pin_btn.setToolTip_(t("tip_unpin" if pinned else "tip_pin"))
+        self.pin_btn.setContentTintColor_(
+            AppKit.NSColor.controlAccentColor()
+            if pinned
+            else AppKit.NSColor.secondaryLabelColor()
+        )
+        popover = getattr(self, "popover", None)
+        if popover is not None:
+            # ApplicationDefined: only explicit actions (ESC, status icon,
+            # unpin + outside click) close a pinned popover.
+            popover.setBehavior_(
+                AppKit.NSPopoverBehaviorApplicationDefined
+                if pinned
+                else AppKit.NSPopoverBehaviorSemitransient
+            )
+
+    def togglePin_(self, sender):
+        self._set_pinned(not self.pinned)
+
     def _stop_fade(self):
         if self._fade_timer is not None:
             self._fade_timer.invalidate()
@@ -1173,7 +1216,12 @@ class AppDelegate(NSObject):
                 AppKit.NSMakeRect(12, POPOVER_H - 70, 150, 18)
             )
             self.clear_btn.setFrame_(
-                AppKit.NSMakeRect(268, POPOVER_H - 70, 80, 18)
+                AppKit.NSMakeRect(236, POPOVER_H - 70, 80, 18)
+            )
+            # The pin stays reachable in the full-view history screen: it moves
+            # into the "Recent / Clear" header row at the right edge.
+            self.pin_btn.setFrame_(
+                AppKit.NSMakeRect(320, POPOVER_H - 72, 28, 22)
             )
             self.table_scroll.setFrame_(
                 AppKit.NSMakeRect(12, 16, POPOVER_W - 24, POPOVER_H - 92)
@@ -1208,6 +1256,9 @@ class AppDelegate(NSObject):
             )
             self.clear_btn.setFrame_(
                 AppKit.NSMakeRect(268, 162, 80, 18)
+            )
+            self.pin_btn.setFrame_(
+                AppKit.NSMakeRect(256, 298, 28, 22)
             )
             self.table_scroll.setFrame_(
                 AppKit.NSMakeRect(12, 16, POPOVER_W - 24, 140)
@@ -1450,6 +1501,8 @@ class AppDelegate(NSObject):
             window.makeFirstResponder_(self.input_view)
 
     def popoverDidClose_(self, notification):
+        # The pin is only meant for the current open popover.
+        self._set_pinned(False)
         if self._debounce_timer is not None:
             self._debounce_timer.invalidate()
             self._debounce_timer = None
