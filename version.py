@@ -5,4 +5,4 @@ Imported by menubar.py (the version line in Settings) and by
 TranslateBar.spec (CFBundleShortVersionString / CFBundleVersion).
 """
 
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
