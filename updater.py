@@ -211,7 +211,11 @@ def validate_dmg(dmg_path: Path, expected_version: str = "") -> dict:
         shutil.rmtree(mount, ignore_errors=True)
         return {"ok": False, "error": "attach failed"}
 
-    apps = sorted(p for p in mount.iterdir() if p.suffix == ".app")
+    try:
+        apps = sorted(p for p in mount.iterdir() if p.suffix == ".app")
+    except OSError as exc:
+        unmount(mount)
+        return {"ok": False, "error": str(exc)}
     if not apps:
         unmount(mount)
         return {"ok": False, "error": "no app in image"}
@@ -221,6 +225,10 @@ def validate_dmg(dmg_path: Path, expected_version: str = "") -> dict:
         with plist_path.open("rb") as fh:
             info = plistlib.load(fh)
     except (OSError, plistlib.InvalidFileException, ValueError):
+        unmount(mount)
+        return {"ok": False, "error": "bad Info.plist"}
+
+    if not isinstance(info, dict):
         unmount(mount)
         return {"ok": False, "error": "bad Info.plist"}
 

@@ -181,15 +181,31 @@ def _read_update_state_file() -> dict:
         return {}
 
 
+def _as_float(value, default=0.0) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_int(value, default=0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
 def load_update_state() -> dict:
+    # state.json is written by us, but a hand-edited or truncated file must not
+    # crash startup — a bad value falls back to its default.
     data = _read_update_state_file()
     settings = _read_settings()
     return {
-        "last_check": float(data.get("last_check") or 0),
+        "last_check": _as_float(data.get("last_check")),
         "version": str(data.get("version") or ""),
         "url": str(data.get("url") or ""),
         "name": str(data.get("name") or ""),
-        "size": int(data.get("size") or 0),
+        "size": _as_int(data.get("size")),
         "sha256": str(data.get("sha256") or ""),
         "skipped": str(settings.get("update_skipped_version") or ""),
     }
@@ -499,6 +515,14 @@ class AppDelegate(NSObject):
         self._load_cached_update()
         self._render_update_banner()
         self._update_auto_check()
+        # A menu-bar app can stay running for weeks, so the launch check alone
+        # would never run again. The timer only asks; _update_auto_check still
+        # enforces the 24h interval from state.json.
+        self._auto_check_timer = (
+            AppKit.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(
+                3600.0, self, "autoCheckTick:", None, True
+            )
+        )
         return self
 
     def _build_status_item(self):
@@ -816,6 +840,7 @@ class AppDelegate(NSObject):
         self.update_info = None
         self.update_stage = "idle"
         self._checking = False
+        self._cancel_download = False
         self._downloaded = 0
         self._downloaded_path = ""
 
@@ -934,6 +959,10 @@ class AppDelegate(NSObject):
             return
         self.startUpdateCheck_(None)
 
+    def autoCheckTick_(self, _timer):
+        # Hourly heartbeat; the real interval is checked against state.json.
+        self._update_auto_check()
+
     def startUpdateCheck_(self, sender=None):
         if self._checking or self.update_stage in ("downloading", "installing"):
             return
@@ -942,18 +971,25 @@ class AppDelegate(NSObject):
         threading.Thread(target=self._check_worker, daemon=True).start()
 
     def _check_worker(self):
-        result = updater.check_for_update(APP_VERSION)
-        if result.get("status") == "update":
-            save_update_state(
-                last_check=time.time(),
-                version=result["version"],
-                url=result.get("url", ""),
-                name=result.get("name", ""),
-                size=result.get("size", 0),
-                sha256=result.get("sha256", ""),
-            )
-        elif result.get("status") == "current":
-            save_update_state(last_check=time.time())
+        # Any unexpected exception must still report back: leaving _checking
+        # set would disable the button and silence every later check.
+        try:
+            result = updater.check_for_update(APP_VERSION)
+            if result.get("status") == "update":
+                save_update_state(
+                    last_check=time.time(),
+                    version=result["version"],
+                    url=result.get("url", ""),
+                    name=result.get("name", ""),
+                    size=result.get("size", 0),
+                    sha256=result.get("sha256", ""),
+                )
+            elif result.get("status") == "current":
+                save_update_state(last_check=time.time())
+            else:
+                result = {"status": "error"}
+        except Exception:
+            result = {"status": "error"}
         self.performSelectorOnMainThread_withObject_waitUntilDone_(
             "applyUpdateCheck:", dict(result), False
         )
@@ -1011,6 +1047,7 @@ class AppDelegate(NSObject):
         if pending is None or not pending["url"]:
             return
         self.update_stage = "downloading"
+        self._cancel_download = False
         self._downloaded = 0
         self._render_update_banner()
         threading.Thread(
@@ -1035,6 +1072,7 @@ class AppDelegate(NSObject):
                 info["sha256"],
                 info["size"],
                 progress=progress,
+                cancelled=lambda: self._cancel_download,
             )
             payload = {"ok": True, "path": str(path), "version": info["version"]}
         except updater.DownloadCancelled:
@@ -1054,8 +1092,11 @@ class AppDelegate(NSObject):
 
     def applyDownloadResult_(self, payload):
         payload = dict(payload)
-        if payload.get("cancelled"):
-            self.update_stage = "available"
+        # Cancelled means the version was skipped mid-download; a result that
+        # arrives after the skip (the download finished just before the flag was
+        # seen) must not bring the banner back either.
+        if payload.get("cancelled") or self._pending_update() is None:
+            self.update_stage = "idle"
             self._render_update_banner()
             return
         if not payload.get("ok"):
@@ -1069,9 +1110,12 @@ class AppDelegate(NSObject):
         self._render_update_banner()
 
     def _start_install(self, pending):
-        dmg = Path(getattr(self, "_downloaded_path", "") or "")
+        # Path("") is Path(".") — an empty path would pass exists() and mount
+        # the working directory. Require a real file.
+        path = str(getattr(self, "_downloaded_path", "") or "")
+        dmg = Path(path) if path else None
         bundle = updater.app_bundle_path()
-        if not dmg.exists():
+        if dmg is None or not dmg.is_file():
             self.update_stage = "failed"
             self._render_update_banner()
             return
@@ -1089,18 +1133,21 @@ class AppDelegate(NSObject):
     def _install_worker(self, dmg, bundle, pending):
         # hdiutil attach takes a couple of seconds — run it off-thread so the UI
         # does not freeze.
-        validated = updater.validate_dmg(dmg, pending["version"])
-        if not validated.get("ok"):
-            self.performSelectorOnMainThread_withObject_waitUntilDone_(
-                "applyInstallFailure:", {"error": validated.get("error", "")}, False
-            )
-            return
+        mount = None
         try:
-            updater.install_update(
-                validated["mount"], validated["app"], bundle, dmg
-            )
-        except OSError:
-            updater.unmount(validated["mount"])
+            validated = updater.validate_dmg(dmg, pending["version"])
+            if not validated.get("ok"):
+                self.performSelectorOnMainThread_withObject_waitUntilDone_(
+                    "applyInstallFailure:", {"error": validated.get("error", "")}, False
+                )
+                return
+            mount = validated["mount"]
+            updater.install_update(mount, validated["app"], bundle, dmg)
+        except Exception:
+            # Whatever went wrong, never leave the image mounted or the banner
+            # stuck on "Installing…".
+            if mount:
+                updater.unmount(mount)
             self.performSelectorOnMainThread_withObject_waitUntilDone_(
                 "applyInstallFailure:", {"error": "spawn"}, False
             )
@@ -1131,9 +1178,13 @@ class AppDelegate(NSObject):
             sha256=pending.get("sha256", ""),
             skipped=pending["version"],
         )
+        if self.update_stage == "downloading":
+            # Stop the worker; its result must not flip the stage back.
+            self._cancel_download = True
         self.update_stage = "idle"
         self._set_banner_visible(False)
         self._sync_update_menu(None)
+        self._update_settings_status("")
 
     def checkUpdatesFromMenu_(self, sender):
         self.openSettings_(sender)
@@ -1144,7 +1195,9 @@ class AppDelegate(NSObject):
         save_update_auto(enabled)
         if enabled:
             self.startUpdateCheck_(None)
-        else:
+        elif not self._busy():
+            # A download/install already in flight is allowed to finish; just
+            # turning the setting off must not reset its stage.
             self.update_stage = "idle"
             self._set_banner_visible(False)
             self._sync_update_menu(None)
