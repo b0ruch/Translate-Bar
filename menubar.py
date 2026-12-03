@@ -646,6 +646,9 @@ class AppDelegate(NSObject):
             self,
             tip=t("tip_pin"),
         )
+        # Same hiding rule as the clear button: the pin only makes sense while
+        # there is text to keep on screen.
+        self.pin_btn.setAlphaValue_(0.0)
         c.addSubview_(self.pin_btn)
         _pointer_cursor(self.pin_btn, self)
 
@@ -1169,10 +1172,11 @@ class AppDelegate(NSObject):
             self.pin_btn.setImage_(None)
             self.pin_btn.setTitle_("📌")
         self.pin_btn.setToolTip_(t("tip_unpin" if pinned else "tip_pin"))
+        # Hold the same tint AppKit paints while the button is pressed
+        # (labelColor) instead of the accent color; unpinned returns to the
+        # default secondary rendering.
         self.pin_btn.setContentTintColor_(
-            AppKit.NSColor.controlAccentColor()
-            if pinned
-            else AppKit.NSColor.secondaryLabelColor()
+            AppKit.NSColor.labelColor() if pinned else None
         )
         popover = getattr(self, "popover", None)
         if popover is not None:
@@ -1185,7 +1189,12 @@ class AppDelegate(NSObject):
             )
 
     def togglePin_(self, sender):
+        if not self.pinned and not self.input_view.string().strip():
+            # A faded-out view still takes clicks; ignore stray hits on the
+            # invisible pin so it cannot be pinned with nothing to keep.
+            return
         self._set_pinned(not self.pinned)
+        self._update_pin_button()
 
     def _stop_fade(self):
         if self._fade_timer is not None:
@@ -1488,6 +1497,7 @@ class AppDelegate(NSObject):
         self.input_view.setString_(text)
         self.placeholder.setHidden_(True)
         self._update_clear_button()
+        self._update_pin_button()
         self._update_input_divider(animate=True)
         self.requestTranslation()
 
@@ -1503,6 +1513,7 @@ class AppDelegate(NSObject):
     def popoverDidClose_(self, notification):
         # The pin is only meant for the current open popover.
         self._set_pinned(False)
+        self._update_pin_button()
         if self._debounce_timer is not None:
             self._debounce_timer.invalidate()
             self._debounce_timer = None
@@ -1747,6 +1758,7 @@ class AppDelegate(NSObject):
         new = str(self.input_view.string())
         self.placeholder.setHidden_(bool(new))
         self._update_clear_button()
+        self._update_pin_button()
         # Synchronous recount: _line_count takes the max of the layout count and
         # the width estimate, so a stale layout cannot undercount lines.
         self._update_input_divider(animate=True)
@@ -1921,6 +1933,18 @@ class AppDelegate(NSObject):
         self.clear_text_btn.animator().setAlphaValue_(target)
         AppKit.NSAnimationContext.endGrouping()
 
+    def _update_pin_button(self):
+        # Same appearance rule as the clear button, plus one exception: an
+        # active pin stays visible even if the text is cleared, otherwise it
+        # could neither be seen nor released.
+        target = 1.0 if (self.pinned or self.input_view.string().strip()) else 0.0
+        if abs(self.pin_btn.alphaValue() - target) < 0.01:
+            return
+        AppKit.NSAnimationContext.beginGrouping()
+        AppKit.NSAnimationContext.currentContext().setDuration_(0.2)
+        self.pin_btn.animator().setAlphaValue_(target)
+        AppKit.NSAnimationContext.endGrouping()
+
     def clearText_(self, sender):
         if self._debounce_timer is not None:
             self._debounce_timer.invalidate()
@@ -1931,6 +1955,7 @@ class AppDelegate(NSObject):
         self._update_input_divider(animate=True)
         self.placeholder.setHidden_(False)
         self._update_clear_button()
+        self._update_pin_button()
         self._set_caption(self._direction_caption())
         window = self.vc.view().window()
         if window is not None:
@@ -2072,6 +2097,7 @@ class AppDelegate(NSObject):
             self._update_input_divider(animate=True)
             self.placeholder.setHidden_(True)
             self._update_clear_button()
+            self._update_pin_button()
             self._set_caption(
                 f"{lang_name(item.get('src_lang', 'auto'))} → "
                 f"{lang_name(item.get('dst_lang', ''))}"
